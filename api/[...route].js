@@ -75,6 +75,7 @@ function toVariante(r) {
   return {
     id: r.id, productoId: r.producto_id, tipo: r.tipo,
     nombre: r.nombre, cantidad: r.cantidad, imagen: r.imagen, colorId: r.color_id,
+    colorHex: r.color_hex || null,
     stockMinimo: r.stock_minimo || 0
   };
 }
@@ -90,6 +91,7 @@ function toPago(r) {
 function toProducto(r) {
   return {
     id: r.id, nombre: r.nombre, categoria: r.categoria, precio: r.precio, costo: r.costo,
+    precioEfectivo: r.precio_efectivo != null ? parseFloat(r.precio_efectivo) : null,
     imagenUrl: r.imagen_url, imagenes: r.imagenes || [], descripcion: r.descripcion,
     guiaDeTalles: r.guia_de_talles, peso: r.peso, dimensiones: r.dimensiones,
     nuevo: r.nuevo, activo: r.activo,
@@ -369,6 +371,7 @@ module.exports = async function handler(req, res) {
   if (method === 'POST' && p === 'run-migration-v5') return handleMigrationV5(req, res);
   if (method === 'POST' && p === 'run-migration-v6') return handleMigrationV6(req, res);
   if (method === 'POST' && p === 'run-migration-v7') return handleMigrationV7(req, res);
+  if (method === 'POST' && p === 'run-migration-v8') return handleMigrationV8(req, res);
 
   // Anuncios — ruta pública
   if (method === 'GET' && p === 'anuncios/activo') return handleGetAnuncioActivo(req, res);
@@ -737,7 +740,7 @@ async function handlePutVenta(req, res, user, id) {
   const body = await parseBody(req);
 
   // Fetch current venta to detect pagado change
-  let qCurrent = adminSupabase.from('ventas').select('pagado, precio_venta, cliente_id, prenda').eq('id', id);
+  let qCurrent = adminSupabase.from('ventas').select('pagado, precio_venta, descuento, tipo_descuento, cantidad, cliente_id, prenda').eq('id', id);
   if (user.role !== 'admin') qCurrent = qCurrent.eq('user_id', user.userId);
   const { data: currentVenta } = await qCurrent.single();
   if (!currentVenta) return json(res, 404, { error: 'Venta no encontrada' });
@@ -748,29 +751,43 @@ async function handlePutVenta(req, res, user, id) {
   if (body.proxCuota   !== undefined) updates.prox_cuota   = body.proxCuota;
   if (body.notas       !== undefined) updates.notas        = body.notas;
   if (body.clienteId   !== undefined) updates.cliente_id   = body.clienteId;
-  if (body.descuento      !== undefined) updates.descuento      = parseFloat(body.descuento) || 0;
-  if (body.tipoDescuento  !== undefined) updates.tipo_descuento = ['fijo','porcentaje'].includes(body.tipoDescuento) ? body.tipoDescuento : 'fijo';
+  if (body.costo       !== undefined) updates.costo        = parseFloat(body.costo);
+  if (body.cantidad    !== undefined) updates.cantidad     = parseInt(body.cantidad);
+  if (body.costoUnitario !== undefined) updates.costo_unitario = parseFloat(body.costoUnitario);
 
-  if (body.precioVenta !== undefined) {
-    updates.precio_venta = parseFloat(body.precioVenta);
-    if (body.pagado !== undefined) {
-      updates.pagado = parseFloat(body.pagado);
-      updates.adeuda = updates.precio_venta - updates.pagado;
+  // Precio, descuento y pagado — cualquier cambio en estos requiere recalcular adeuda
+  const precioVentaFinal   = body.precioVenta   !== undefined ? parseFloat(body.precioVenta)   : parseFloat(currentVenta.precio_venta);
+  const descuentoFinal     = body.descuento     !== undefined ? parseFloat(body.descuento) || 0 : parseFloat(currentVenta.descuento)   || 0;
+  const tipoDescuentoFinal = body.tipoDescuento !== undefined
+    ? (['fijo','porcentaje'].includes(body.tipoDescuento) ? body.tipoDescuento : 'fijo')
+    : (currentVenta.tipo_descuento || 'fijo');
+  const cantidadFinal      = updates.cantidad   !== undefined ? updates.cantidad                : parseInt(currentVenta.cantidad) || 1;
+  const pagadoFinal        = body.pagado        !== undefined ? parseFloat(body.pagado)         : parseFloat(currentVenta.pagado) || 0;
+
+  if (body.precioVenta   !== undefined) updates.precio_venta  = precioVentaFinal;
+  if (body.descuento     !== undefined) updates.descuento     = descuentoFinal;
+  if (body.tipoDescuento !== undefined) updates.tipo_descuento = tipoDescuentoFinal;
+  if (body.pagado        !== undefined) updates.pagado        = pagadoFinal;
+  if (body.precioUnitario !== undefined) {
+    updates.precio_unitario = parseFloat(body.precioUnitario);
+    if (body.precioVenta === undefined) {
+      updates.precio_venta = updates.precio_unitario * cantidadFinal;
     }
   }
-  if (body.costo !== undefined)        updates.costo           = parseFloat(body.costo);
-  if (body.cantidad !== undefined)     updates.cantidad        = parseInt(body.cantidad);
-  if (body.precioUnitario !== undefined) updates.precio_unitario = parseFloat(body.precioUnitario);
-  if (body.costoUnitario  !== undefined) updates.costo_unitario  = parseFloat(body.costoUnitario);
-  if (body.precioUnitario !== undefined && body.precioVenta === undefined) {
-    const pu  = parseFloat(body.precioUnitario);
-    const qty = updates.cantidad || parseInt(body.cantidad) || 1;
-    updates.precio_venta = pu * qty;
-    if (body.pagado !== undefined) {
-      updates.pagado = parseFloat(body.pagado);
-      updates.adeuda = updates.precio_venta - updates.pagado;
-    }
+
+  // Recalcular adeuda si cambió algún campo que afecta el saldo
+  const afectaSaldo = body.precioVenta !== undefined || body.descuento !== undefined
+    || body.tipoDescuento !== undefined || body.pagado !== undefined
+    || body.precioUnitario !== undefined || body.cantidad !== undefined;
+
+  if (afectaSaldo) {
+    const pvFinal = updates.precio_venta !== undefined ? updates.precio_venta : precioVentaFinal;
+    const precioConDesc = tipoDescuentoFinal === 'porcentaje'
+      ? pvFinal * (1 - descuentoFinal / 100)
+      : Math.max(0, pvFinal - descuentoFinal);
+    updates.adeuda = Math.max(0, precioConDesc - pagadoFinal);
   }
+
   updates.updated_at = new Date().toISOString();
 
   let q = adminSupabase.from('ventas').update(updates).eq('id', id);
@@ -912,21 +929,28 @@ async function handlePostProducto(req, res, user) {
   const precio = parseFloat(body.precio) || 0;
   if (precio <= 0) return json(res, 400, { error: 'El precio del producto debe ser mayor a $0' });
   const row = {
-    user_id:        user.role === 'admin' ? (body.userId || user.userId) : user.userId,
+    user_id:         user.role === 'admin' ? (body.userId || user.userId) : user.userId,
     nombre,
-    categoria:      body.categoria || '',
+    categoria:       body.categoria || '',
     precio,
-    costo:          parseFloat(body.costo)  || 0,
-    imagen_url:     body.imagenUrl || '',
-    imagenes:       body.imagenes  || [],
-    descripcion:    body.descripcion || '',
-    guia_de_talles: body.guiaDeTalles || '',
-    peso:           parseInt(body.peso) || 0,
-    dimensiones:    body.dimensiones || '',
-    nuevo:          !!body.nuevo,
-    activo:         body.activo !== false
+    precio_efectivo: body.precioEfectivo != null ? (parseFloat(body.precioEfectivo) || null) : null,
+    costo:           parseFloat(body.costo)  || 0,
+    imagen_url:      body.imagenUrl || '',
+    imagenes:        body.imagenes  || [],
+    descripcion:     body.descripcion || '',
+    guia_de_talles:  body.guiaDeTalles || '',
+    peso:            parseInt(body.peso) || 0,
+    dimensiones:     body.dimensiones || '',
+    nuevo:           !!body.nuevo,
+    activo:          body.activo !== false
   };
-  const { data, error } = await adminSupabase.from('productos').insert(row).select('*, producto_variantes(*)').single();
+  let { data, error } = await adminSupabase.from('productos').insert(row).select('*, producto_variantes(*)').single();
+  // Fallback: si precio_efectivo no existe aún, reintentar sin él
+  if (error && error.message && error.message.includes('precio_efectivo')) {
+    const { precio_efectivo: _pe, ...rowFallback } = row;
+    const retry = await adminSupabase.from('productos').insert(rowFallback).select('*, producto_variantes(*)').single();
+    data = retry.data; error = retry.error;
+  }
   if (error) return json(res, 500, { error: error.message });
   return json(res, 201, toProducto(data));
 }
@@ -941,8 +965,9 @@ async function handlePutProducto(req, res, user, id) {
   for (const [k, v] of Object.entries(map)) {
     if (body[k] !== undefined) updates[v] = body[k];
   }
-  if (body.precio    !== undefined) updates.precio    = parseFloat(body.precio);
-  if (body.costo     !== undefined) updates.costo     = parseFloat(body.costo);
+  if (body.precio          !== undefined) updates.precio          = parseFloat(body.precio);
+  if (body.precioEfectivo  !== undefined) updates.precio_efectivo = body.precioEfectivo != null ? (parseFloat(body.precioEfectivo) || null) : null;
+  if (body.costo           !== undefined) updates.costo           = parseFloat(body.costo);
   if (body.imagenUrl !== undefined) updates.imagen_url = body.imagenUrl;
   if (body.imagenes  !== undefined) updates.imagenes  = body.imagenes;
   if (body.peso      !== undefined) updates.peso      = parseInt(body.peso);
@@ -952,7 +977,15 @@ async function handlePutProducto(req, res, user, id) {
 
   let q = adminSupabase.from('productos').update(updates).eq('id', id);
   if (user.role !== 'admin') q = q.eq('user_id', user.userId);
-  const { data, error } = await q.select('*, producto_variantes(*)').single();
+  let { data, error } = await q.select('*, producto_variantes(*)').single();
+  // Fallback: si precio_efectivo no existe aún, reintentar sin él
+  if (error && error.message && error.message.includes('precio_efectivo')) {
+    const { precio_efectivo: _pe, ...updatesFallback } = updates;
+    let q2 = adminSupabase.from('productos').update(updatesFallback).eq('id', id);
+    if (user.role !== 'admin') q2 = q2.eq('user_id', user.userId);
+    const retry = await q2.select('*, producto_variantes(*)').single();
+    data = retry.data; error = retry.error;
+  }
   if (error) return json(res, 500, { error: error.message });
   return json(res, 200, toProducto(data));
 }
@@ -980,6 +1013,7 @@ async function handlePostVariante(req, res, user, productoId) {
   if (prodErr || !prod) return json(res, 404, { error: 'Producto no encontrado' });
 
   const body = await parseBody(req);
+  const hexRaw = body.colorHex;
   const row = {
     producto_id:     productoId,
     user_id:         user.userId,
@@ -988,6 +1022,7 @@ async function handlePostVariante(req, res, user, productoId) {
     cantidad:        parseInt(body.cantidad) || 0,
     imagen:          body.imagen || '',
     color_id:        body.colorId || null,
+    color_hex:       (hexRaw && /^#[0-9A-Fa-f]{6}$/.test(hexRaw)) ? hexRaw : null,
     precio_variante: body.precio_variante != null ? (parseFloat(body.precio_variante) || null) : null
   };
   const { data, error } = await adminSupabase.from('producto_variantes').insert(row).select().single();
@@ -1002,6 +1037,10 @@ async function handlePutVariante(req, res, user, id) {
   if (body.cantidad    !== undefined) updates.cantidad    = parseInt(body.cantidad);
   if (body.imagen      !== undefined) updates.imagen      = body.imagen;
   if (body.colorId     !== undefined) updates.color_id    = body.colorId;
+  if (body.colorHex    !== undefined) {
+    const hex = body.colorHex;
+    updates.color_hex = (hex && /^#[0-9A-Fa-f]{6}$/.test(hex)) ? hex : null;
+  }
   if (body.stockMinimo !== undefined) updates.stock_minimo = parseInt(body.stockMinimo) || 0;
 
   const { data, error } = await adminSupabase
@@ -1326,7 +1365,7 @@ async function handleTiendaPublica(req, res, rawPublicId) {
   // Productos — solo campos públicos, nunca SELECT *
   const { data: productos, error: prodErr, count } = await adminSupabase
     .from('productos')
-    .select('id, nombre, categoria, precio, imagenes, descripcion, nuevo, destacado, orden, producto_variantes(id, tipo, nombre, cantidad, imagen, color_id)', { count: 'exact' })
+    .select('id, nombre, categoria, precio, imagenes, descripcion, guia_de_talles, precio_efectivo, nuevo, destacado, orden, producto_variantes(id, tipo, nombre, cantidad, imagen, color_id, color_hex)', { count: 'exact' })
     .eq('user_id', perfil.id)
     .eq('activo', true)
     .order('orden', { ascending: true })
@@ -1341,24 +1380,37 @@ async function handleTiendaPublica(req, res, rawPublicId) {
 
   // Mapear: nunca exponer cantidad exacta de stock
   const productosPublicos = (productos || []).map(p => ({
-    id:          p.id,
-    nombre:      p.nombre,
-    categoria:   p.categoria,
-    precio:      p.precio,
-    imagenes:    p.imagenes || [],
-    descripcion: p.descripcion || '',
-    nuevo:       !!p.nuevo,
-    destacado:   !!p.destacado,
-    orden:       p.orden || 0,
-    variantes:   (p.producto_variantes || []).map(v => ({
+    id:            p.id,
+    nombre:        p.nombre,
+    categoria:     p.categoria,
+    precio:        p.precio,
+    precioEfectivo: p.precio_efectivo != null ? parseFloat(p.precio_efectivo) : null,
+    imagenes:      p.imagenes || [],
+    descripcion:   p.descripcion || '',
+    guiaDeTalles:  p.guia_de_talles || '',
+    nuevo:         !!p.nuevo,
+    destacado:     !!p.destacado,
+    orden:         p.orden || 0,
+    variantes:     (p.producto_variantes || []).map(v => ({
       id:         v.id,
       tipo:       v.tipo,
       nombre:     v.nombre,
       disponible: (v.cantidad || 0) > 0,
       imagen:     v.imagen || '',
       colorId:    v.color_id || null,
+      colorHex:   v.color_hex || null,
     })),
   }));
+
+  // Categorías — desde tabla propia, nunca derivadas de productos
+  const { data: categorias } = await adminSupabase
+    .from('categorias_producto')
+    .select('nombre, orden')
+    .eq('user_id', perfil.id)
+    .order('orden', { ascending: true })
+    .order('nombre', { ascending: true });
+
+  const categoriasPublicas = (categorias || []).map(c => c.nombre).filter(Boolean);
 
   // Log no bloqueante
   logActividad(null, '', 'api_tienda_acceso',
@@ -1368,6 +1420,7 @@ async function handleTiendaPublica(req, res, rawPublicId) {
   return res.status(200).json({
     tienda:      mp?.tienda_nombre || 'Tienda',
     productos:   productosPublicos,
+    categorias:  categoriasPublicas,
     total:       count || 0,
     pagina,
     hay_mas:     (offset + limit) < (count || 0),
@@ -2676,7 +2729,34 @@ async function handleMigrationV3(req, res) {
     ['ALTER stock_minimo', `ALTER TABLE producto_variantes ADD COLUMN IF NOT EXISTS stock_minimo INTEGER DEFAULT 0`],
     ['ALTER meta_mensual', `ALTER TABLE perfiles ADD COLUMN IF NOT EXISTS meta_mensual NUMERIC(12,2) DEFAULT NULL`],
     ['ALTER gastos categoria', `ALTER TABLE gastos ADD COLUMN IF NOT EXISTS categoria TEXT DEFAULT 'otros'`],
-    ['CREATE VIEW saldos_clientes', `CREATE OR REPLACE VIEW saldos_clientes AS SELECT c.id AS cliente_id, c.user_id, c.nombre, c.telefono, COALESCE(SUM(v.precio_venta * COALESCE(v.cantidad, 1)), 0) AS total_comprado, COALESCE(SUM(p.monto), 0) AS total_pagado, COALESCE(SUM(v.precio_venta * COALESCE(v.cantidad, 1)), 0) - COALESCE(SUM(p.monto), 0) AS saldo FROM clientes c LEFT JOIN ventas v ON v.cliente_id = c.id AND v.user_id = c.user_id LEFT JOIN pagos p ON p.cliente_id = c.id AND p.user_id = c.user_id GROUP BY c.id, c.user_id, c.nombre, c.telefono`],
+    ['CREATE VIEW saldos_clientes', `CREATE OR REPLACE VIEW saldos_clientes AS
+  SELECT
+    c.id          AS cliente_id,
+    c.user_id,
+    c.nombre,
+    c.telefono,
+    COALESCE(SUM(
+      CASE
+        WHEN v.tipo_descuento = 'porcentaje'
+          THEN v.precio_venta * (1 - COALESCE(v.descuento,0)/100)
+        ELSE v.precio_venta - COALESCE(v.descuento,0)
+      END * COALESCE(v.cantidad,1)
+    ), 0) AS total_comprado,
+    COALESCE(SUM(p.monto), 0) AS total_pagado,
+    COALESCE(SUM(
+      CASE
+        WHEN v.tipo_descuento = 'porcentaje'
+          THEN v.precio_venta * (1 - COALESCE(v.descuento,0)/100)
+        ELSE v.precio_venta - COALESCE(v.descuento,0)
+      END * COALESCE(v.cantidad,1)
+    ), 0) - COALESCE(SUM(p.monto), 0) AS saldo,
+    COUNT(DISTINCT v.id)  AS cant_compras,
+    MAX(v.fecha_compra)   AS ultima_compra,
+    MAX(p.fecha)          AS ultimo_pago
+  FROM clientes c
+  LEFT JOIN ventas v ON v.cliente_id = c.id AND v.user_id = c.user_id
+  LEFT JOIN pagos  p ON p.cliente_id = c.id AND p.user_id = c.user_id
+  GROUP BY c.id, c.user_id, c.nombre, c.telefono`],
     ['MIGRATE pagos existentes', `INSERT INTO pagos (user_id, cliente_id, monto, fecha, medio_pago, nota) SELECT v.user_id, v.cliente_id, (v.precio_venta * COALESCE(v.cantidad, 1)) - COALESCE(v.adeuda, 0), COALESCE(v.fecha_compra, v.created_at::date), 'efectivo', 'Pago migrado desde sistema anterior (venta ID: ' || v.id || ')' FROM ventas v WHERE v.cliente_id IS NOT NULL AND ((v.precio_venta * COALESCE(v.cantidad, 1)) - COALESCE(v.adeuda, 0)) > 0 AND NOT EXISTS (SELECT 1 FROM pagos p WHERE p.nota = 'Pago migrado desde sistema anterior (venta ID: ' || v.id || ')')`],
   ];
 
@@ -2892,6 +2972,11 @@ async function handleTiendaGetConfig(req, res, rawPublicId) {
     whatsapp_numero:        cfg.whatsapp_numero || '',
     envio_gratis_desde:     cfg.envio_gratis_desde ? parseFloat(cfg.envio_gratis_desde) : null,
     fuentes_custom:         cfg.fuentes_custom || [],
+    precio_dual_habilitado: cfg.precio_dual_habilitado || false,
+    precio_dual_porcentaje: cfg.precio_dual_porcentaje != null ? parseFloat(cfg.precio_dual_porcentaje) : 10,
+    cbu:                    cfg.cbu     || null,
+    alias:                  cfg.alias   || null,
+    titular:                cfg.titular || null,
   });
 }
 
@@ -3435,6 +3520,7 @@ const ALLOWED_CONFIG_FIELDS = [
   'banner_boton_texto','banner_boton_url','secciones',
   'franja_texto','franja_activa','instagram_url',
   'whatsapp_numero','envio_gratis_desde','fuentes_custom',
+  'precio_dual_habilitado','precio_dual_porcentaje','cbu','alias','titular',
 ];
 
 function sanitizeText(v, maxLen = 500) {
@@ -3487,6 +3573,13 @@ async function handlePutMiTiendaConfig(req, res, user) {
       updates[field] = !!v;
     } else if (field === 'envio_gratis_desde') {
       updates[field] = v === null ? null : Math.max(0, parseFloat(v) || 0);
+    } else if (field === 'precio_dual_habilitado') {
+      updates[field] = !!v;
+    } else if (field === 'precio_dual_porcentaje') {
+      const pct = parseFloat(v);
+      if (!isNaN(pct) && pct >= 1 && pct <= 50) updates[field] = pct;
+    } else if (['cbu','alias','titular'].includes(field)) {
+      updates[field] = typeof v === 'string' ? v.trim().slice(0, 100) : null;
     } else {
       updates[field] = sanitizeText(v, field === 'descripcion' ? 1000 : 200);
     }
@@ -3497,7 +3590,7 @@ async function handlePutMiTiendaConfig(req, res, user) {
     .from('tienda_config').update(updates).eq('user_id', user.userId);
 
   // Si falla por columna inexistente, guardar sin las columnas opcionales no migradas aún
-  const COLS_OPCIONALES = ['banner_titulo_partes', 'fuentes_custom'];
+  const COLS_OPCIONALES = ['banner_titulo_partes', 'fuentes_custom', 'precio_dual_habilitado', 'precio_dual_porcentaje', 'cbu', 'alias', 'titular'];
   if (error && error.message && COLS_OPCIONALES.some(c => error.message.includes(c))) {
     const { banner_titulo_partes: _d1, fuentes_custom: _d2, ...updatesFallback } = updates;
     const retry = await adminSupabase
@@ -3705,16 +3798,49 @@ async function handleDeleteCategoria(req, res, user, id) {
     return json(res, 409, { ok: false, error: `TIENE_PRODUCTOS:${count}`, productos_afectados: count, nombre: cat.nombre });
   }
 
-  if ((count || 0) > 0) {
-    await adminSupabase.from('productos')
-      .update({ categoria: null })
-      .eq('user_id', user.userId)
-      .eq('categoria', cat.nombre);
-  }
+  // No limpiar categoria en productos — el string queda como texto huérfano
+  // sin perder el dato. El usuario puede reasignar desde la app.
   const { error } = await adminSupabase
     .from('categorias_producto').delete().eq('id', id).eq('user_id', user.userId);
   if (error) return json(res, 500, { error: error.message });
   return json(res, 200, { ok: true });
+}
+
+// ── MIGRACIÓN V8 — precio_dual + datos bancarios ─────────────────────────────
+async function handleMigrationV8(req, res) {
+  const secret = process.env.CRON_SECRET;
+  const auth = req.headers['authorization'] || '';
+  if (!secret || auth !== `Bearer ${secret}`) return json(res, 401, { error: 'Unauthorized' });
+
+  const steps = [];
+  async function exec(label, sql) {
+    try {
+      const { error } = await adminSupabase.rpc('exec_sql', { sql });
+      if (error) throw error;
+      steps.push({ ok: true, label });
+    } catch(e) { steps.push({ ok: false, label, error: e.message }); }
+  }
+
+  await exec('precio_efectivo en productos', `
+    ALTER TABLE productos ADD COLUMN IF NOT EXISTS precio_efectivo NUMERIC(12,2) DEFAULT NULL
+  `);
+  await exec('precio_dual_habilitado en tienda_config', `
+    ALTER TABLE tienda_config ADD COLUMN IF NOT EXISTS precio_dual_habilitado BOOLEAN DEFAULT false
+  `);
+  await exec('precio_dual_porcentaje en tienda_config', `
+    ALTER TABLE tienda_config ADD COLUMN IF NOT EXISTS precio_dual_porcentaje NUMERIC(5,2) DEFAULT 10.00
+  `);
+  await exec('cbu en tienda_config', `
+    ALTER TABLE tienda_config ADD COLUMN IF NOT EXISTS cbu TEXT DEFAULT NULL
+  `);
+  await exec('alias en tienda_config', `
+    ALTER TABLE tienda_config ADD COLUMN IF NOT EXISTS alias TEXT DEFAULT NULL
+  `);
+  await exec('titular en tienda_config', `
+    ALTER TABLE tienda_config ADD COLUMN IF NOT EXISTS titular TEXT DEFAULT NULL
+  `);
+
+  return json(res, 200, { steps });
 }
 
 // ── MIGRACIÓN V7 — categorias_producto + activar tienda ──────────────────────

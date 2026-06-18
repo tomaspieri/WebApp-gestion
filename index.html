@@ -181,6 +181,9 @@ tfoot tr td{font-weight:600;color:var(--text);border-top:1px solid var(--border)
 .img-thumb-remove{position:absolute;top:-6px;right:-6px;width:18px;height:18px;border-radius:50%;background:var(--danger);color:#fff;border:none;cursor:pointer;font-size:10px;display:flex;align-items:center;justify-content:center;padding:0}
 .img-thumb-badge{position:absolute;bottom:3px;left:3px;background:rgba(0,0,0,.6);color:#fff;font-size:9px;padding:1px 5px;border-radius:3px;pointer-events:none}
 .img-thumb-badge.new{left:auto;right:3px;background:rgba(168,134,113,.8)}
+.img-thumb-wrap[draggable="true"]{cursor:grab}
+.img-thumb-wrap[draggable="true"]:active{cursor:grabbing}
+.img-thumb-wrap.drag-over{outline:2px dashed var(--primary,#2c6fad);outline-offset:2px;background:rgba(44,111,173,.07)}
 .img-upload-label{display:inline-flex;align-items:center;gap:6px;padding:8px 14px;background:transparent;border:1px dashed var(--border);border-radius:6px;cursor:pointer;font-size:12px;color:var(--text-2);transition:border-color .15s,color .15s;font-weight:500}
 .img-upload-label:hover{border-color:var(--accent);color:var(--accent)}
 .mp-connect-panel{background:var(--surface-2);border:1px solid var(--border);border-radius:6px;padding:14px;margin-top:4px}
@@ -398,6 +401,14 @@ input,select,textarea{font-size:16px!important}
 }
 @media(max-width:500px){
   .cms-tab-btn{padding:6px 10px!important;font-size:11px!important}
+}
+@media(max-width:400px){
+  .main-content{padding:calc(60px + var(--banner-h,0px)) 10px 20px}
+  .stat-card{padding:10px 12px}
+  .stat-value{font-size:18px}
+  .stats-grid{grid-template-columns:1fr 1fr;gap:8px}
+  .card{padding:12px}
+  .btn{padding:7px 10px;font-size:12px}
 }
 </style>
 <script>
@@ -881,14 +892,35 @@ input,select,textarea{font-size:16px!important}
           </select>
         </div>
       </div>
-      <div class="form-row">
-        <div class="form-group">
-          <label class="form-label">Precio de venta ($)</label>
-          <input type="number" class="form-input" id="prod-precio" placeholder="0.00" min="0" step="0.01">
+      <!-- PRECIO SIMPLE (doble precio desactivado) -->
+      <div id="precio-simple-group">
+        <div class="form-row">
+          <div class="form-group">
+            <label class="form-label">Precio de venta ($)</label>
+            <input type="number" class="form-input" id="prod-precio" placeholder="0.00" min="0" step="0.01">
+          </div>
+          <div class="form-group">
+            <label class="form-label">Costo ($)</label>
+            <input type="number" class="form-input" id="prod-costo" placeholder="0.00" min="0" step="0.01">
+          </div>
+        </div>
+      </div>
+      <!-- PRECIO DUAL (doble precio activado) -->
+      <div id="precio-cuotas-group" style="display:none">
+        <div class="form-row">
+          <div class="form-group">
+            <label class="form-label">Precio efectivo / transferencia ($)</label>
+            <input type="number" class="form-input" id="prod-precio-efectivo" placeholder="0.00" min="0" step="0.01" oninput="calcularPrecioCuotas()">
+          </div>
+          <div class="form-group">
+            <label class="form-label">Costo ($)</label>
+            <input type="number" class="form-input" id="prod-costo" placeholder="0.00" min="0" step="0.01">
+          </div>
         </div>
         <div class="form-group">
-          <label class="form-label">Costo ($)</label>
-          <input type="number" class="form-input" id="prod-costo" placeholder="0.00" min="0" step="0.01">
+          <label class="form-label">Precio de lista con cuotas ($) <span id="prod-precio-cuotas-label" style="font-weight:400;text-transform:none;letter-spacing:0;color:var(--text-3)"></span></label>
+          <input type="number" class="form-input" id="prod-precio-cuotas" placeholder="Calculado automáticamente" readonly style="background:var(--surface-2);color:var(--text-3);cursor:not-allowed">
+          <input type="hidden" id="prod-precio">
         </div>
       </div>
       <div class="form-group">
@@ -1008,13 +1040,25 @@ input,select,textarea{font-size:16px!important}
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-bottom:12px">
       <div class="form-group" style="margin:0;flex:1;min-width:120px">
         <label class="form-label">Nombre del color</label>
-        <input type="text" class="form-input" id="nueva-color-nombre" placeholder="Negro, Blanco, Azul...">
+        <input type="text" class="form-input" id="nueva-color-nombre" placeholder="Negro, Azul...">
       </div>
-      <div class="form-group" style="margin:0;flex:2;min-width:200px">
+      <div class="form-group" style="margin:0">
+        <label class="form-label">Color del circulo</label>
+        <div style="display:flex;align-items:center;gap:8px">
+          <input type="color" id="nueva-color-hex" value="#cccccc"
+            style="width:44px;height:36px;border:1px solid var(--border);border-radius:6px;cursor:pointer;padding:2px;background:none">
+          <span id="nueva-color-hex-val" style="font-size:11px;color:var(--text-3)">#cccccc</span>
+        </div>
+      </div>
+      <div class="form-group" style="margin:0;flex:2;min-width:180px">
         <label class="form-label">URL de imagen (opcional)</label>
         <input type="text" class="form-input" id="nueva-color-imagen" placeholder="https://...">
       </div>
       <button type="button" class="btn btn-success" onclick="agregarColor()">Agregar</button>
+    </div>
+    <div class="form-group" style="margin:0 0 12px;width:100%;display:none" id="color-foto-selector-wrap">
+      <label class="form-label">O elegir de las fotos del producto</label>
+      <div id="color-foto-selector" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px"></div>
     </div>
     <div class="info-box" style="font-size:12px;margin-bottom:0">
       <strong>¿Sin colores?</strong> Si tu producto no tiene colores, usá el botón "Talle sin color" que aparece en la lista de arriba para agregar talles directamente.
@@ -2726,6 +2770,11 @@ let _gastosShowAll = false;
 async function renderConfig(){
   setMain(`<div class="loading-page"><div class="spinner"></div></div>`);
   const cfg = await api('GET','/api/config');
+  // Cargar tienda-config para precios y datos bancarios
+  let cfgPrecio = {};
+  try { const r = await api('GET', '/api/tienda-config'); cfgPrecio = r.config || r || {}; } catch {}
+  if (!_miTiendaConfig) _miTiendaConfig = cfgPrecio;
+  else Object.assign(_miTiendaConfig, cfgPrecio);
   const tgCfg = cfg.telegramConfigurado || false;
   _tgPanelOpen = tgCfg;
   // Usar tipoCuenta del servidor (más fresco que el cache de _currentUser)
@@ -3006,6 +3055,56 @@ async function renderConfig(){
   ${esTienda
     ? _acc('tienda','Mi Tienda Online',tiendaConfigurada?cfg.tiendaNombre:'No configurada',tiendaConfigurada,tiendaContent)
     : _acc('tienda-activar','Tienda online','Inactiva',false,activarTiendaContent)}
+  ${_acc('precios','Precios y transferencias','Sistema de doble precio · Datos bancarios', !!(cfgPrecio.cbu || cfgPrecio.precio_dual_habilitado), `
+    <div style="padding:4px 0 16px">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:16px;padding:0 0 16px;border-bottom:1px solid var(--border)">
+        <div>
+          <div style="font-size:13px;font-weight:600;color:var(--text)">Doble precio (efectivo / cuotas)</div>
+          <div style="font-size:12px;color:var(--text-2);margin-top:4px;max-width:400px;line-height:1.6">
+            Activá para cargar el precio efectivo y que el sistema calcule el precio de lista con cuotas.
+            La web muestra el precio con cuotas; si la clienta paga por transferencia, ve el descuento aplicado en tiempo real.
+          </div>
+        </div>
+        <label class="toggle-sw" style="flex-shrink:0">
+          <input type="checkbox" id="cfg-precio-dual" ${cfgPrecio.precio_dual_habilitado ? 'checked' : ''} onchange="guardarPrecioDual()" />
+          <span class="toggle-sw-slider"></span>
+        </label>
+      </div>
+      <div id="cfg-precio-dual-detalle" style="display:${cfgPrecio.precio_dual_habilitado ? 'block' : 'none'};padding-top:14px;border-bottom:1px solid var(--border);padding-bottom:16px">
+        <div class="form-group" style="max-width:220px">
+          <label class="form-label">% de descuento por transferencia</label>
+          <input type="number" class="form-input" id="cfg-descuento-pct" min="1" max="50" step="0.5"
+            value="${cfgPrecio.precio_dual_porcentaje ?? 10}" onchange="guardarPrecioDual()" />
+        </div>
+        <p style="font-size:11px;color:var(--text-2);margin-top:8px;line-height:1.6">
+          Con 10%: precio de lista = precio efectivo &divide; 0.90<br>
+          Ejemplo: efectivo $10.000 &rarr; lista $11.100 &rarr; descuento $1.100
+        </p>
+      </div>
+    </div>
+
+    <div style="margin-top:4px">
+      <div style="font-size:11px;font-weight:600;color:var(--text-3);text-transform:uppercase;letter-spacing:.07em;margin-bottom:12px">Datos bancarios para transferencias</div>
+      <p style="font-size:12px;color:var(--text-2);margin-bottom:14px;line-height:1.6">
+        Estos datos aparecen en el checkout cuando la clienta elige pagar por transferencia.
+      </p>
+      <div style="display:flex;flex-direction:column;gap:12px;max-width:400px">
+        <div class="form-group">
+          <label class="form-label">CBU</label>
+          <input type="text" class="form-input" id="cfg-cbu" maxlength="22" placeholder="0000000000000000000000" value="${cfgPrecio.cbu || ''}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">Alias</label>
+          <input type="text" class="form-input" id="cfg-alias" maxlength="30" placeholder="CHANA.INDUMENTARIA" value="${cfgPrecio.alias || ''}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">Titular</label>
+          <input type="text" class="form-input" id="cfg-titular" maxlength="80" placeholder="Nombre del titular" value="${cfgPrecio.titular || ''}" />
+        </div>
+        <button onclick="guardarDatosBancarios()" class="btn btn-primary btn-sm">Guardar datos bancarios</button>
+      </div>
+    </div>
+  `)}
   ${_acc('alertas','Alertas de deudas vencidas','Email · Telegram',alertasActivas,alertasContent)}
   ${_acc('cuenta','Datos de la cuenta',_currentUser?.nombre||'',cuentaConfigurada,cuentaContent)}
 
@@ -4531,12 +4630,18 @@ async function guardarCantidadDirecta() {
 let prodExistingImages = []; // URLs ya guardadas
 let prodNewFiles = [];       // File objects recién seleccionados
 let prodImagesToDelete = []; // URLs a borrar de Storage al guardar
+let _prodImgsUnificadas = []; // [{tipo:'existing',src}, {tipo:'new',file,src}]
 
 function resetImageState() {
   prodExistingImages = [];
   prodNewFiles = [];
   prodImagesToDelete = [];
+  _prodImgsUnificadas = [];
   renderImagesGrid();
+}
+
+function _escHtml(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
 
 async function uploadImageToStorage(file, productoId) {
@@ -4576,43 +4681,101 @@ function renderImagesGrid() {
   if (!grid) return;
   grid.innerHTML = '';
 
-  prodExistingImages.forEach((imgPath, i) => {
-    const wrap = document.createElement('div');
-    wrap.className = 'img-thumb-wrap';
-    const src = imgPath.startsWith('http') ? imgPath : `/api/preview-imagen?path=${encodeURIComponent(imgPath)}`;
-    wrap.innerHTML = `
-      <img src="${src}" onerror="this.style.opacity='.25'" loading="lazy">
-      ${i === 0 ? '<span class="img-thumb-badge">Principal</span>' : ''}
-      <button type="button" class="img-thumb-remove" onclick="removeExistingImage(${i})" title="Quitar">✕</button>
-    `;
-    grid.appendChild(wrap);
-  });
+  _prodImgsUnificadas = [
+    ...prodExistingImages.map(function(src) { return { tipo: 'existing', src: src }; }),
+    ...prodNewFiles.map(function(file) { return { tipo: 'new', file: file, src: URL.createObjectURL(file) }; }),
+  ];
 
-  prodNewFiles.forEach((file, i) => {
-    const url = URL.createObjectURL(file);
+  _prodImgsUnificadas.forEach(function(item, i) {
     const wrap = document.createElement('div');
     wrap.className = 'img-thumb-wrap';
-    const isFirst = prodExistingImages.length === 0 && i === 0;
-    wrap.innerHTML = `
-      <img src="${url}">
-      ${isFirst ? '<span class="img-thumb-badge">Principal</span>' : ''}
-      <span class="img-thumb-badge new">Nueva</span>
-      <button type="button" class="img-thumb-remove" onclick="removeNewImage(${i})" title="Quitar">✕</button>
-    `;
+    wrap.draggable = true;
+    wrap.dataset.index = i;
+
+    const img = document.createElement('img');
+    img.src = item.src;
+    img.onerror = function() { this.style.opacity = '.25'; };
+    img.loading = 'lazy';
+    wrap.appendChild(img);
+
+    if (i === 0) {
+      const badge = document.createElement('span');
+      badge.className = 'img-thumb-badge';
+      badge.textContent = 'Principal';
+      wrap.appendChild(badge);
+    }
+    if (item.tipo === 'new') {
+      const badgeNew = document.createElement('span');
+      badgeNew.className = 'img-thumb-badge new';
+      badgeNew.textContent = 'Nueva';
+      wrap.appendChild(badgeNew);
+    }
+
+    const removeBtn = document.createElement('button');
+    removeBtn.type = 'button';
+    removeBtn.className = 'img-thumb-remove';
+    removeBtn.title = 'Quitar';
+    removeBtn.textContent = '✕';
+    removeBtn.addEventListener('click', function() { _removeImageByIndex(i); });
+    wrap.appendChild(removeBtn);
+
+    wrap.addEventListener('dragstart', function(e) {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', String(i));
+      wrap.style.opacity = '0.45';
+    });
+    wrap.addEventListener('dragend', function() {
+      wrap.style.opacity = '';
+      grid.querySelectorAll('.img-thumb-wrap').forEach(function(w) { w.classList.remove('drag-over'); });
+    });
+    wrap.addEventListener('dragover', function(e) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      grid.querySelectorAll('.img-thumb-wrap').forEach(function(w) { w.classList.remove('drag-over'); });
+      wrap.classList.add('drag-over');
+    });
+    wrap.addEventListener('dragleave', function() {
+      wrap.classList.remove('drag-over');
+    });
+    wrap.addEventListener('drop', function(e) {
+      e.preventDefault();
+      wrap.classList.remove('drag-over');
+      const fromIdx = parseInt(e.dataTransfer.getData('text/plain'), 10);
+      const toIdx = i;
+      if (fromIdx === toIdx) return;
+      const moved = _prodImgsUnificadas.splice(fromIdx, 1)[0];
+      _prodImgsUnificadas.splice(toIdx, 0, moved);
+      prodExistingImages = _prodImgsUnificadas.filter(function(x) { return x.tipo === 'existing'; }).map(function(x) { return x.src; });
+      prodNewFiles = _prodImgsUnificadas.filter(function(x) { return x.tipo === 'new'; }).map(function(x) { return x.file; });
+      renderImagesGrid();
+    });
+
     grid.appendChild(wrap);
   });
 }
 
-function removeExistingImage(index) {
-  const url = prodExistingImages[index];
-  if (url && url.startsWith('http')) prodImagesToDelete.push(url);
-  prodExistingImages.splice(index, 1);
+function _removeImageByIndex(idx) {
+  const item = _prodImgsUnificadas[idx];
+  if (!item) return;
+  if (item.tipo === 'existing' && item.src.startsWith('http')) {
+    prodImagesToDelete.push(item.src);
+  }
+  _prodImgsUnificadas.splice(idx, 1);
+  prodExistingImages = _prodImgsUnificadas.filter(function(x) { return x.tipo === 'existing'; }).map(function(x) { return x.src; });
+  prodNewFiles = _prodImgsUnificadas.filter(function(x) { return x.tipo === 'new'; }).map(function(x) { return x.file; });
   renderImagesGrid();
 }
+
+function removeExistingImage(index) { _removeImageByIndex(index); }
 
 function removeNewImage(index) {
-  prodNewFiles.splice(index, 1);
-  renderImagesGrid();
+  let count = 0;
+  for (let i = 0; i < _prodImgsUnificadas.length; i++) {
+    if (_prodImgsUnificadas[i].tipo === 'new') {
+      if (count === index) { _removeImageByIndex(i); return; }
+      count++;
+    }
+  }
 }
 
 function onImageFilesSelected(event) {
@@ -5141,6 +5304,9 @@ async function abrirModalProducto(id = null) {
       document.getElementById('prod-nombre').value = p.nombre || '';
       document.getElementById('prod-categoria').value = p.categoria || '';
       document.getElementById('prod-precio').value = p.precio || '';
+      const efEl = document.getElementById('prod-precio-efectivo');
+      if (efEl) efEl.value = p.precioEfectivo != null ? p.precioEfectivo : '';
+      calcularPrecioCuotas();
       document.getElementById('prod-costo').value = p.costo || '';
       document.getElementById('prod-descripcion').value = p.descripcion || '';
       document.getElementById('prod-guia-talles').value = p.guia_de_talles || '';
@@ -5154,6 +5320,11 @@ async function abrirModalProducto(id = null) {
       renderImagesGrid();
     }
   }
+  // Cargar config de precios si no está disponible aún
+  if (!_miTiendaConfig) {
+    try { const r = await api('GET', '/api/tienda-config'); _miTiendaConfig = r.config || r || {}; } catch {}
+  }
+  togglePrecioDualUI();
   openModal('modal-producto');
 }
 
@@ -5164,6 +5335,14 @@ async function submitProducto(e) {
   btn.disabled = true;
   const id = document.getElementById('producto-id').value;
   const nombre = document.getElementById('prod-nombre').value.trim();
+  const dualActivo = (_miTiendaConfig?.precio_dual_habilitado) || false;
+  const precioEfectivo = dualActivo ? (parseFloat(document.getElementById('prod-precio-efectivo')?.value) || 0) : null;
+  if (dualActivo) {
+    // En modo dual, precio del hidden field (ya calculado) o recalcular
+    const pct = parseFloat(_miTiendaConfig?.precio_dual_porcentaje || 10);
+    const calculado = precioEfectivo > 0 ? Math.round(precioEfectivo / (1 - pct / 100) / 100) * 100 : 0;
+    document.getElementById('prod-precio').value = calculado || '';
+  }
   const precio = parseFloat(document.getElementById('prod-precio').value) || 0;
   if (!nombre) { showFormError(e.target, 'El nombre del producto es requerido.'); btn.disabled=false; return; }
   if (!id && precio <= 0) { showFormError(e.target, 'El precio debe ser mayor a $0.'); btn.disabled=false; return; }
@@ -5171,6 +5350,7 @@ async function submitProducto(e) {
     nombre,
     categoria: document.getElementById('prod-categoria').value,
     precio: document.getElementById('prod-precio').value,
+    precioEfectivo: dualActivo ? (precioEfectivo || null) : null,
     costo: document.getElementById('prod-costo').value,
     descripcion: document.getElementById('prod-descripcion').value.trim(),
     guia_de_talles: document.getElementById('prod-guia-talles').value.trim(),
@@ -5267,7 +5447,12 @@ async function abrirModalVariantes(productoId) {
   document.getElementById('variantes-producto-nombre').textContent = p ? p.nombre : productoId;
   document.getElementById('nueva-color-nombre').value = '';
   document.getElementById('nueva-color-imagen').value = '';
+  const hexEl = document.getElementById('nueva-color-hex');
+  const hexVal = document.getElementById('nueva-color-hex-val');
+  if (hexEl) hexEl.value = '#cccccc';
+  if (hexVal) hexVal.textContent = '#cccccc';
   await cargarVariantesModal(productoId);
+  renderColorFotoSelector('nueva-color-imagen');
   // Pre-fill unico quantity if exists
   const unicoVar = variantesCache.find(v => v.tipo === 'unico');
   document.getElementById('unico-cantidad').value = unicoVar ? unicoVar.cantidad : '';
@@ -5398,22 +5583,74 @@ async function eliminarVariante(varId) {
 }
 
 async function agregarColor() {
-  const nombre = document.getElementById('nueva-color-nombre').value.trim();
-  const imagen = document.getElementById('nueva-color-imagen').value.trim();
-  if (!nombre) { alert('Ingresá el nombre del color'); return; }
+  const nombre = (document.getElementById('nueva-color-nombre').value || '').trim();
+  const imagen = (document.getElementById('nueva-color-imagen').value || '').trim();
+  const hexRaw = (document.getElementById('nueva-color-hex')?.value || '').trim();
+  const colorHex = /^#[0-9A-Fa-f]{6}$/.test(hexRaw) ? hexRaw : null;
+
+  if (!nombre) { showToast('Ingresa el nombre del color', 3000); return; }
   if (!variantesModalProductoId) return;
   try {
-    const nueva = await api('POST', `/api/productos/${variantesModalProductoId}/variantes`, { tipo: 'color', nombre, imagen, colorId: '', cantidad: 0 });
+    const nueva = await api('POST', `/api/productos/${variantesModalProductoId}/variantes`, {
+      tipo: 'color', nombre, imagen: imagen || '', colorId: '', cantidad: 0, colorHex
+    });
     const p = productos.find(x => x.id === variantesModalProductoId);
     if (p) { if (!p.variantes) p.variantes = []; p.variantes.push(nueva); }
     variantesCache.push(nueva);
     document.getElementById('nueva-color-nombre').value = '';
     document.getElementById('nueva-color-imagen').value = '';
-    renderVariantesList();
+    const hexEl = document.getElementById('nueva-color-hex');
+    const hexVal = document.getElementById('nueva-color-hex-val');
+    if (hexEl) hexEl.value = '#cccccc';
+    if (hexVal) hexVal.textContent = '#cccccc';
+    await cargarVariantesModal(variantesModalProductoId);
+    showToast('Color agregado');
   } catch (err) {
-    alert('Error al agregar color: ' + err.message);
+    showToast(err.message || 'Error al agregar color', 4000);
   }
 }
+
+function renderColorFotoSelector(targetInputId) {
+  const wrap = document.getElementById('color-foto-selector-wrap');
+  const grid = document.getElementById('color-foto-selector');
+  if (!wrap || !grid) return;
+
+  const p = productos.find(x => x.id === variantesModalProductoId);
+  const imgs = (p && Array.isArray(p.imagenes) && p.imagenes.length)
+    ? p.imagenes
+    : (p && p.imagenUrl ? [p.imagenUrl] : []);
+
+  if (!imgs.length) { wrap.style.display = 'none'; return; }
+  wrap.style.display = 'block';
+  grid.innerHTML = '';
+
+  imgs.forEach(function(imgUrl) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.title = 'Usar esta foto para el color';
+    btn.style.cssText = 'padding:0;border:2px solid transparent;background:none;cursor:pointer;border-radius:4px;overflow:hidden;width:56px;height:56px;flex-shrink:0;transition:border-color .15s';
+    const img = document.createElement('img');
+    img.src = imgUrl;
+    img.style.cssText = 'width:100%;height:100%;object-fit:cover;display:block';
+    img.onerror = function() { this.style.opacity = '.3'; };
+    btn.appendChild(img);
+    btn.addEventListener('click', function() {
+      grid.querySelectorAll('button').forEach(function(b) { b.style.borderColor = 'transparent'; });
+      btn.style.borderColor = 'var(--primary,#2c6fad)';
+      const input = document.getElementById(targetInputId);
+      if (input) input.value = imgUrl;
+    });
+    grid.appendChild(btn);
+  });
+}
+
+// Color picker label en tiempo real
+document.addEventListener('input', function(e) {
+  if (e.target && e.target.id === 'nueva-color-hex') {
+    const val = document.getElementById('nueva-color-hex-val');
+    if (val) val.textContent = e.target.value;
+  }
+});
 
 async function agregarTalleAColor(colorId) {
   const nombreEl = document.getElementById(`nt-${colorId}`);
@@ -5507,6 +5744,57 @@ async function procesarVentasOnline() {
 // ─── MI TIENDA ────────────────────────────────────────────────────────────────
 let _miTiendaPeriodo = 'semana';
 let _miTiendaConfig  = null;
+
+function calcularPrecioCuotas() {
+  const cfg = _miTiendaConfig || {};
+  const pct    = parseFloat(cfg.precio_dual_porcentaje || 10);
+  const factor = 1 / (1 - pct / 100);
+  const inputEf    = document.getElementById('prod-precio-efectivo');
+  const inputCuotas = document.getElementById('prod-precio-cuotas');
+  const labelCuotas = document.getElementById('prod-precio-cuotas-label');
+  const hiddenPrecio = document.getElementById('prod-precio');
+  if (!inputEf || !inputCuotas) return;
+  const efectivo = parseFloat(inputEf.value) || 0;
+  const cuotas   = efectivo > 0 ? Math.round(efectivo * factor / 100) * 100 : 0;
+  inputCuotas.value = cuotas || '';
+  if (hiddenPrecio) hiddenPrecio.value = cuotas || '';
+  if (labelCuotas) labelCuotas.textContent = cuotas ? `(${pct}% por encima del precio efectivo)` : '';
+}
+
+function togglePrecioDualUI() {
+  const habilitado  = _miTiendaConfig?.precio_dual_habilitado ?? false;
+  const cuotasGroup = document.getElementById('precio-cuotas-group');
+  const simpleGroup = document.getElementById('precio-simple-group');
+  if (cuotasGroup) cuotasGroup.style.display = habilitado ? 'block' : 'none';
+  if (simpleGroup) simpleGroup.style.display = habilitado ? 'none'  : 'block';
+}
+
+async function guardarPrecioDual() {
+  const habilitado = document.getElementById('cfg-precio-dual')?.checked ?? false;
+  const porcentaje = parseFloat(document.getElementById('cfg-descuento-pct')?.value) || 10;
+  const detalle = document.getElementById('cfg-precio-dual-detalle');
+  if (detalle) detalle.style.display = habilitado ? 'block' : 'none';
+  try {
+    await api('PUT', '/api/tienda-config', { precio_dual_habilitado: habilitado, precio_dual_porcentaje: porcentaje });
+    if (!_miTiendaConfig) _miTiendaConfig = {};
+    _miTiendaConfig.precio_dual_habilitado = habilitado;
+    _miTiendaConfig.precio_dual_porcentaje = porcentaje;
+    togglePrecioDualUI();
+    showToast('Configuración guardada');
+  } catch(e) { showToast(e.message || 'Error al guardar', 4000); }
+}
+
+async function guardarDatosBancarios() {
+  const cbu     = document.getElementById('cfg-cbu')?.value?.trim()     || '';
+  const alias   = document.getElementById('cfg-alias')?.value?.trim()   || '';
+  const titular = document.getElementById('cfg-titular')?.value?.trim() || '';
+  try {
+    await api('PUT', '/api/tienda-config', { cbu, alias, titular });
+    if (!_miTiendaConfig) _miTiendaConfig = {};
+    Object.assign(_miTiendaConfig, { cbu, alias, titular });
+    showToast('Datos bancarios guardados');
+  } catch(e) { showToast(e.message || 'Error al guardar', 4000); }
+}
 let _miTiendaTab     = 'apariencia';
 let _promosCache     = [];
 
