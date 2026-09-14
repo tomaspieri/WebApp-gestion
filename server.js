@@ -311,7 +311,7 @@ async function nextNumeroVenta(userId) {
 }
 
 // ─── RUTAS PÚBLICAS ───────────────────────────────────────────────────────────
-const PUBLIC = ['/health', '/api/auth/login', '/api/mp/callback'];
+const PUBLIC = ['/health', '/api/auth/login', '/api/auth/refresh', '/api/mp/callback'];
 
 // ─── ROUTER ───────────────────────────────────────────────────────────────────
 async function handleRequest(req, res) {
@@ -353,12 +353,30 @@ async function handleRequest(req, res) {
     });
     if (error || !data?.session) return json(res, 401, { error: 'Credenciales incorrectas' });
     const { data: perfil } = await supabaseAdmin()
-      .from('perfiles').select('rol, nombre').eq('id', data.user.id).single();
+      .from('perfiles').select('rol, activo, nombre, tipo_cuenta, tienda_configurada').eq('id', data.user.id).single();
+    if (!perfil?.activo) return json(res, 403, { error: 'Cuenta desactivada' });
     return json(res, 200, {
-      ok: true,
-      access_token: data.session.access_token,
-      rol: perfil?.rol || 'usuario',
-      nombre: perfil?.nombre || '',
+      token: data.session.access_token,
+      refreshToken: data.session.refresh_token,
+      user: {
+        id: data.user.id, email: data.user.email,
+        rol: perfil.rol, nombre: perfil.nombre,
+        tipoCuenta: perfil.tipo_cuenta || 'gestion',
+        tiendaConfigurada: perfil.tienda_configurada || false,
+      },
+    });
+  }
+
+  // ── Auth: refresh ───────────────────────────────────────────────────────────
+  if (p === '/api/auth/refresh' && method === 'POST') {
+    const b = await readBody(req);
+    if (!b.refreshToken) return json(res, 400, { error: 'Falta refreshToken' });
+    const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { auth: { persistSession: false } });
+    const { data, error } = await sb.auth.refreshSession({ refresh_token: b.refreshToken });
+    if (error || !data?.session) return json(res, 401, { error: 'Sesión inválida o expirada' });
+    return json(res, 200, {
+      token: data.session.access_token,
+      refreshToken: data.session.refresh_token,
     });
   }
 

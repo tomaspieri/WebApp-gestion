@@ -1243,23 +1243,36 @@ function setRefreshToken(t, persist) {
 }
 function clearRefreshToken()      { localStorage.removeItem('gestion_refresh_token'); sessionStorage.removeItem('gestion_refresh_token'); }
 
+let _refreshInFlight = null;
 async function tryRefreshToken() {
-  const rt = getRefreshToken();
-  if (!rt) return false;
-  // Preservar el mismo storage que eligió el usuario al hacer login
-  const persist = !!localStorage.getItem('gestion_token') || !!localStorage.getItem('gestion_refresh_token');
+  // Si ya hay un refresh en curso, todos los llamadores concurrentes esperan
+  // el mismo resultado en vez de disparar cada uno su propio POST /api/auth/refresh.
+  // Los refresh tokens de Supabase rotan en cada uso: dos refresh simultáneos con
+  // el mismo refresh token invalidan el token del otro y terminan cerrando la sesión.
+  if (_refreshInFlight) return _refreshInFlight;
+  _refreshInFlight = (async () => {
+    const rt = getRefreshToken();
+    if (!rt) return false;
+    // Preservar el mismo storage que eligió el usuario al hacer login
+    const persist = !!localStorage.getItem('gestion_token') || !!localStorage.getItem('gestion_refresh_token');
+    try {
+      const res = await fetch('/api/auth/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken: rt })
+      });
+      if (!res.ok) return false;
+      const data = await res.json();
+      setToken(data.token, persist ? undefined : false);
+      if (data.refreshToken) setRefreshToken(data.refreshToken, persist ? undefined : false);
+      return true;
+    } catch { return false; }
+  })();
   try {
-    const res = await fetch('/api/auth/refresh', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refreshToken: rt })
-    });
-    if (!res.ok) return false;
-    const data = await res.json();
-    setToken(data.token, persist ? undefined : false);
-    if (data.refreshToken) setRefreshToken(data.refreshToken, persist ? undefined : false);
-    return true;
-  } catch { return false; }
+    return await _refreshInFlight;
+  } finally {
+    _refreshInFlight = null;
+  }
 }
 
 let _tokenRefreshTimer = null;
@@ -1353,9 +1366,22 @@ async function doLogin(e) {
     if (_currentUser.rol === 'admin') {
       showPage('admin-dashboard');
     } else {
-      showPage('dashboard');
       await loadAll();
-      showPage('dashboard');
+      const savedHash = location.hash.replace('#', '');
+      if (savedHash && savedHash !== 'dashboard') {
+        const [savedPage, savedExtra] = savedHash.split(':');
+        const paginasValidas = [
+          'dashboard','clientes','cliente-detalle','ventas','meses',
+          'deudas','gastos','resultados','config','stock','mi-tienda','perfil'
+        ];
+        if (paginasValidas.includes(savedPage)) {
+          showPage(savedPage, savedExtra || undefined);
+        } else {
+          showPage('dashboard');
+        }
+      } else {
+        showPage('dashboard');
+      }
     }
     iniciarNotificaciones();
   } catch (err) {
@@ -1371,6 +1397,7 @@ function doLogout() {
 }
 
 function confirmarLogout() {
+  history.replaceState(null, '', location.pathname);
   closeModal('modal-logout');
   _manualLogout = true;
   _performLogout(false);
@@ -1381,6 +1408,7 @@ function _performLogout(expired) {
   clearToken();
   clearRefreshToken();
   clearInterval(_tokenRefreshTimer);
+  clearInterval(_notifPollTimer);
   sessionStorage.clear();
   _currentUser = null;
   _bannerHidden = false;
@@ -1895,6 +1923,10 @@ function updateNav(page) {
 
 async function showPage(page,extra){
   currentPage=page; closeSidebar();
+  const hashVal = extra ? `${page}:${extra}` : page;
+  if (location.hash !== '#' + hashVal) {
+    history.replaceState(null, '', '#' + hashVal);
+  }
   updateNav(page);
   setMain('<div class="loading-page"><span class="spinner"></span> Cargando...</div>');
 
@@ -2549,21 +2581,22 @@ function debounceSaveNotas() {
 }
 
 async function eliminarPago(id) {
-  if (!confirm('¿Eliminar este pago?')) return;
-  const pago = _ccData?.pagos?.find(p=>p.id===id);
-  try {
-    await api('DELETE', `/api/pagos/${id}`);
-    showToast('Pago eliminado.');
-    if (_ccData && pago) {
-      _ccData.pagos = _ccData.pagos.filter(p=>p.id!==id);
-      const newSaldo = (parseFloat(_ccData.saldo)||0) + parseFloat(pago.monto);
-      _ccData.saldo = newSaldo;
-      _ccData.totalPagado = Math.max(0, (parseFloat(_ccData.totalPagado)||0) - parseFloat(pago.monto));
-      const c = clientes.find(c=>c.id===currentClienteId);
-      if (c) c.saldo = newSaldo;
-      _renderCCDetail();
-    }
-  } catch(e) { alert(e.message); }
+  showConfirm('¿Eliminar este pago?', async () => {
+    const pago = _ccData?.pagos?.find(p=>p.id===id);
+    try {
+      await api('DELETE', `/api/pagos/${id}`);
+      showToast('Pago eliminado.');
+      if (_ccData && pago) {
+        _ccData.pagos = _ccData.pagos.filter(p=>p.id!==id);
+        const newSaldo = (parseFloat(_ccData.saldo)||0) + parseFloat(pago.monto);
+        _ccData.saldo = newSaldo;
+        _ccData.totalPagado = Math.max(0, (parseFloat(_ccData.totalPagado)||0) - parseFloat(pago.monto));
+        const c = clientes.find(c=>c.id===currentClienteId);
+        if (c) c.saldo = newSaldo;
+        _renderCCDetail();
+      }
+    } catch(e) { showToast(e.message); }
+  });
 }
 
 // ─── TODAS LAS VENTAS ─────────────────────────────────────────────────────────
@@ -3404,14 +3437,15 @@ async function saveAvatarUpload() {
 }
 
 async function deleteAvatar() {
-  if (!confirm('¿Eliminar tu foto de perfil?')) return;
-  try {
-    await api('DELETE', '/api/perfil/avatar');
-    if (_currentUser) _currentUser.avatarUrl = null;
-    _updateSidebarAvatar();
-    showToast('Foto eliminada');
-    renderPerfil();
-  } catch(e) { showToast('Error: ' + e.message); }
+  showConfirm('¿Eliminar tu foto de perfil?', async () => {
+    try {
+      await api('DELETE', '/api/perfil/avatar');
+      if (_currentUser) _currentUser.avatarUrl = null;
+      _updateSidebarAvatar();
+      showToast('Foto eliminada');
+      renderPerfil();
+    } catch(e) { showToast('Error: ' + e.message); }
+  });
 }
 
 function _updateSidebarAvatar() {
@@ -3617,15 +3651,15 @@ async function regenTiendaId() {
     '⚠️ ATENCIÓN: Si regenerás el ID, la tienda dejará de funcionar hasta que actualices TIENDA_ID en Vercel con el nuevo valor.\n\nEscribí CONFIRMAR para continuar:'
   );
   if (confirmText !== 'CONFIRMAR') {
-    if (confirmText !== null) alert('Texto incorrecto. Escribí exactamente: CONFIRMAR');
+    if (confirmText !== null) showToast('Texto incorrecto. Escribí exactamente: CONFIRMAR');
     return;
   }
   try {
     const r = await api('POST', '/api/tienda/regen-id', {});
-    alert('ID regenerado exitosamente:\n\n' + r.tiendaPublicId + '\n\nActualizá la variable de entorno TIENDA_ID en tu proyecto de Vercel con este nuevo valor.');
+    showToast('ID regenerado: ' + r.tiendaPublicId + ' — actualizá TIENDA_ID en Vercel');
     renderConfig();
   } catch(e) {
-    alert('Error al regenerar el ID: ' + e.message);
+    showToast('Error al regenerar el ID: ' + e.message);
   }
 }
 
@@ -3777,6 +3811,24 @@ function validatePagoMonto() {
   } else {
     previewEl.innerHTML = `<span style="color:var(--success)">✓ Quedará con saldo a favor: ${fmt(Math.abs(restante))}</span>`;
   }
+}
+
+function showConfirm(msg, onSi, onNo) {
+  const msgEl = document.getElementById('confirm-message');
+  const btn   = document.getElementById('confirm-btn');
+  if (!msgEl || !btn) {
+    if (window.confirm(msg)) { if (onSi) onSi(); } else { if (onNo) onNo(); }
+    return;
+  }
+  msgEl.textContent = msg;
+  const btnNuevo = btn.cloneNode(true);
+  btn.parentNode.replaceChild(btnNuevo, btn);
+  btnNuevo.textContent = 'Confirmar';
+  btnNuevo.onclick = () => {
+    closeModal('modal-confirm');
+    if (onSi) onSi();
+  };
+  openModal('modal-confirm');
 }
 
 function showToast(msg, duration=3500) {
@@ -4351,8 +4403,8 @@ async function submitVenta(e){
     costoUnitario:  parseFloat(document.getElementById('venta-costo-unit').value)||0,
     pagado,
     medioPago:      pagoToggle ? medioPago : undefined,
-    fechaCompra:    document.getElementById('venta-fecha-compra').value,
-    proxCuota:      document.getElementById('venta-prox-cuota').value,
+    fechaCompra:    document.getElementById('venta-fecha-compra').value   || undefined,
+    proxCuota:      document.getElementById('venta-prox-cuota').value     || undefined,
     notas:          document.getElementById('venta-notas').value.trim(),
     descuento,
     tipoDescuento:  tipoDesc,
@@ -4366,11 +4418,31 @@ async function submitVenta(e){
     // Actualizar estado local sin recargar
     if (id) {
       const idx = ventas.findIndex(v=>v.id===id);
-      if (idx >= 0) ventas[idx] = resultado;
-      if (currentPage==='cliente-detalle' && _ccData) {
-        const ci = _ccData.ventas.findIndex(v=>v.id===id);
-        if (ci >= 0) _ccData.ventas[ci] = resultado;
-        _renderCCDetail(); return;
+      if (idx >= 0) {
+        const ventaAnterior = ventas[idx];
+        ventas[idx] = resultado;
+
+        const adeudaAnterior = parseFloat(ventaAnterior?.adeuda) || 0;
+        const adeudaNueva    = parseFloat(resultado?.adeuda)     || 0;
+        const deltaAdeuda    = adeudaNueva - adeudaAnterior;
+
+        const cIdx = clientes.findIndex(c => c.id === (resultado.clienteId || ventaAnterior.clienteId));
+        if (cIdx >= 0) {
+          clientes[cIdx].saldo = Math.max(0, (parseFloat(clientes[cIdx].saldo) || 0) + deltaAdeuda);
+        }
+
+        if (currentPage === 'cliente-detalle' && _ccData) {
+          const ci = _ccData.ventas.findIndex(v => v.id === id);
+          if (ci >= 0) _ccData.ventas[ci] = resultado;
+          _ccData.saldo       = Math.max(0, (parseFloat(_ccData.saldo)       || 0) + deltaAdeuda);
+          _ccData.totalComprado = Math.max(0,
+            (parseFloat(_ccData.totalComprado) || 0)
+            - (parseFloat(ventaAnterior?.precioVenta) || 0)
+            + (parseFloat(resultado?.precioVenta)     || 0)
+          );
+          _renderCCDetail();
+          return;
+        }
       }
     } else {
       ventas.unshift(resultado);
@@ -4432,12 +4504,20 @@ async function submitGasto(e){
 
 document.querySelectorAll('.modal-overlay').forEach(o=>o.addEventListener('click',e=>{if(e.target===o)o.classList.remove('open');}));
 document.addEventListener('keydown',e=>{ if(e.key==='Escape'){ const open=document.querySelector('.modal-overlay.open'); if(open) open.classList.remove('open'); } });
+window.addEventListener('popstate', () => {
+  if (!_currentUser) return;
+  const hash = location.hash.replace('#', '');
+  if (!hash) { showPage('dashboard'); return; }
+  const [pg, ex] = hash.split(':');
+  showPage(pg, ex || undefined);
+});
 
 // ─── NOTIFICACIONES ──────────────────────────────────────────────────────────
 let _notifCache = [];
 let _notifUnread = 0;
 let _sbRealtimeChannel = null;
 
+let _notifPollTimer = null;
 function iniciarNotificaciones() {
   if (!_currentUser || _currentUser.rol === 'admin') return;
   // Mostrar campana
@@ -4446,7 +4526,8 @@ function iniciarNotificaciones() {
   cargarNotificaciones();
   iniciarRealtimeNotif();
   // Polling de respaldo cada 60 segundos
-  setInterval(cargarNotificaciones, 60000);
+  clearInterval(_notifPollTimer);
+  _notifPollTimer = setInterval(cargarNotificaciones, 60000);
 }
 
 async function cargarNotificaciones() {
@@ -4622,7 +4703,7 @@ async function guardarCantidadDirecta() {
     }
     showToast('Cantidad guardada.');
   } catch (err) {
-    alert('Error al guardar: ' + err.message);
+    showToast('Error al guardar: ' + err.message);
   }
 }
 
@@ -4782,7 +4863,7 @@ function onImageFilesSelected(event) {
   const files = Array.from(event.target.files);
   const total = prodExistingImages.length + prodNewFiles.length + files.length;
   if (total > 10) {
-    alert(`Máximo 10 fotos en total. Ya tenés ${prodExistingImages.length + prodNewFiles.length} seleccionadas.`);
+    showToast(`Máximo 10 fotos en total. Ya tenés ${prodExistingImages.length + prodNewFiles.length} seleccionadas.`);
     event.target.value = '';
     return;
   }
@@ -4970,11 +5051,12 @@ async function conectarMP() {
 }
 
 async function desconectarMP() {
-  if (!confirm('¿Desconectar MercadoPago?')) return;
-  try {
-    await api('POST', '/api/mp/disconnect');
-    await showPage('config');
-  } catch (e) { alert('Error: ' + e.message); }
+  showConfirm('¿Desconectar MercadoPago?', async () => {
+    try {
+      await api('POST', '/api/mp/disconnect');
+      await showPage('config');
+    } catch (e) { showToast('Error: ' + e.message); }
+  });
 }
 
 async function sincronizarMP() {
@@ -5163,7 +5245,7 @@ async function _crearCategoriaAlVuelo(select) {
     const sec = document.getElementById('categorias-section');
     if (sec) renderCategoriasSection();
   } catch(e) {
-    alert('Error al crear la categoría: ' + e.message);
+    showToast('Error al crear la categoría: ' + e.message);
     select.value = '';
   }
 }
@@ -5230,7 +5312,7 @@ async function _renombrarCategoria(id, nombreActual) {
     productos.forEach(p => { if (p.categoria === nombreActual) p.categoria = nuevo; });
     renderCategoriasSection();
     showToast(`Categoría renombrada a "${nuevo}".`);
-  } catch(e) { alert('Error: ' + e.message); }
+  } catch(e) { showToast('Error: ' + e.message); }
 }
 
 async function _moverCatOrden(id, idx, delta) {
@@ -5246,7 +5328,7 @@ async function _moverCatOrden(id, idx, delta) {
     ]);
     _categoriaCache = null;
     renderCategoriasSection();
-  } catch(e) { alert('Error: ' + e.message); }
+  } catch(e) { showToast('Error: ' + e.message); }
 }
 
 async function _eliminarCategoria(id, nombre) {
@@ -5260,16 +5342,17 @@ async function _eliminarCategoria(id, nombre) {
     const msg = e.message || '';
     if (msg.startsWith('TIENE_PRODUCTOS:')) {
       const count = parseInt(msg.split(':')[1]) || 0;
-      if (!confirm(`La categoría "${nombre}" la usan ${count} producto(s). Si la eliminás, quedarán sin categoría. ¿Confirmar?`)) return;
-      try {
-        await api('DELETE', `/api/gestion/categorias/${id}?force=true`);
-        _categoriaCache = null;
-        productos.forEach(p => { if (p.categoria === nombre) p.categoria = null; });
-        renderCategoriasSection();
-        showToast(`Categoría "${nombre}" eliminada.`);
-      } catch(e2) { alert('Error: ' + e2.message); }
+      showConfirm(`La categoría "${nombre}" la usan ${count} producto(s). Si la eliminás, quedarán sin categoría. ¿Confirmar?`, async () => {
+        try {
+          await api('DELETE', `/api/gestion/categorias/${id}?force=true`);
+          _categoriaCache = null;
+          productos.forEach(p => { if (p.categoria === nombre) p.categoria = null; });
+          renderCategoriasSection();
+          showToast(`Categoría "${nombre}" eliminada.`);
+        } catch(e2) { showToast('Error: ' + e2.message); }
+      });
     } else {
-      alert('Error: ' + msg);
+      showToast('Error: ' + msg);
     }
   }
 }
@@ -5553,7 +5636,7 @@ async function actualizarVariante(varId, cantidad) {
     const p = productos.find(x => x.id === variantesModalProductoId);
     if (p) { const vi = p.variantes.find(x => x.id === varId); if (vi) vi.cantidad = parseInt(cantidad) || 0; }
   } catch (err) {
-    alert('Error al actualizar: ' + err.message);
+    showToast('Error al actualizar: ' + err.message);
   }
 }
 
@@ -5566,7 +5649,7 @@ async function actualizarImagenColor(colorId, imagen) {
     const p = productos.find(x => x.id === variantesModalProductoId);
     if (p) { const vi = p.variantes.find(x => x.id === colorId); if (vi) vi.imagen = imagen; }
   } catch (err) {
-    alert('Error al actualizar imagen: ' + err.message);
+    showToast('Error al actualizar imagen: ' + err.message);
   }
 }
 
@@ -5578,7 +5661,7 @@ async function eliminarVariante(varId) {
     if (p) p.variantes = p.variantes.filter(v => v.id !== varId);
     renderVariantesList();
   } catch (err) {
-    alert('Error al eliminar: ' + err.message);
+    showToast('Error al eliminar: ' + err.message);
   }
 }
 
@@ -5657,7 +5740,7 @@ async function agregarTalleAColor(colorId) {
   const cantEl = document.getElementById(`nc-${colorId}`);
   const nombre = nombreEl ? nombreEl.value.trim() : '';
   const cantidad = cantEl ? (parseInt(cantEl.value) || 0) : 0;
-  if (!nombre) { alert('Ingresá el nombre del talle'); return; }
+  if (!nombre) { showToast('Ingresá el nombre del talle'); return; }
   if (!variantesModalProductoId) return;
   try {
     const nueva = await api('POST', `/api/productos/${variantesModalProductoId}/variantes`, { tipo: 'talle', nombre, cantidad, colorId, imagen: '' });
@@ -5666,7 +5749,7 @@ async function agregarTalleAColor(colorId) {
     variantesCache.push(nueva);
     renderVariantesList();
   } catch (err) {
-    alert('Error al agregar talle: ' + err.message);
+    showToast('Error al agregar talle: ' + err.message);
   }
 }
 
@@ -5675,7 +5758,7 @@ async function agregarTalleGeneral() {
   const cantEl = document.getElementById('nc-general');
   const nombre = nombreEl ? nombreEl.value.trim() : '';
   const cantidad = cantEl ? (parseInt(cantEl.value) || 0) : 0;
-  if (!nombre) { alert('Ingresá el nombre del talle'); return; }
+  if (!nombre) { showToast('Ingresá el nombre del talle'); return; }
   if (!variantesModalProductoId) return;
   try {
     const nueva = await api('POST', `/api/productos/${variantesModalProductoId}/variantes`, { tipo: 'talle', nombre, cantidad, colorId: '', imagen: '' });
@@ -5684,7 +5767,7 @@ async function agregarTalleGeneral() {
     variantesCache.push(nueva);
     renderVariantesList();
   } catch (err) {
-    alert('Error al agregar talle: ' + err.message);
+    showToast('Error al agregar talle: ' + err.message);
   }
 }
 
@@ -5735,7 +5818,7 @@ async function procesarVentasOnline() {
     btn.style.display = 'none';
     await loadAll();
   } catch (err) {
-    alert('Error al procesar: ' + err.message);
+    showToast('Error al procesar: ' + err.message);
     btn.disabled = false;
     btn.innerHTML = 'Procesar todas y descontar stock';
   }
@@ -6645,7 +6728,7 @@ async function guardarApariencia() {
 }
 
 async function eliminarLogo() {
-  if (!confirm('Eliminar el logo de la tienda?')) return;
+  showConfirm('¿Eliminar el logo de la tienda?', async () => {
   const previewEl = document.getElementById('logo-preview');
   const prev = _miTiendaConfig?.logo_url;
   if (previewEl) previewEl.innerHTML = `<div style="color:var(--text-3);font-size:12px">Eliminando...</div>`;
@@ -6665,6 +6748,7 @@ async function eliminarLogo() {
       : `<div onclick="document.getElementById('logo-upload').click()" style="width:100%;min-height:80px;border:2px dashed var(--border);border-radius:8px;display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--text-3);font-size:13px">Subir logo (JPG/PNG/WebP, máx 2MB)</div>`;
     showToast('Error al eliminar logo', 'error');
   }
+  });
 }
 
 async function guardarBanner() {
@@ -6744,13 +6828,14 @@ async function togglePromo(id, activa) {
 }
 
 async function eliminarPromo(id) {
-  if (!confirm('¿Eliminar este código de descuento?')) return;
-  try {
-    await api('DELETE', `/api/promociones/${id}`);
-    _promosCache = _promosCache.filter(p => p.id !== id);
-    document.getElementById('cms-tab-content').innerHTML = renderTabDescuentos();
-    showToast('Código eliminado');
-  } catch(e) { showToast('Error al eliminar', 'error'); }
+  showConfirm('¿Eliminar este código de descuento?', async () => {
+    try {
+      await api('DELETE', `/api/promociones/${id}`);
+      _promosCache = _promosCache.filter(p => p.id !== id);
+      document.getElementById('cms-tab-content').innerHTML = renderTabDescuentos();
+      showToast('Código eliminado');
+    } catch(e) { showToast('Error al eliminar', 'error'); }
+  });
 }
 
 // ─── STOCK SIN TIENDA ─────────────────────────────────────────────────────────
@@ -6844,15 +6929,16 @@ async function toggleUsuario(id, activar) {
   try {
     await api('POST', `/api/admin/usuarios/${id}/${activar?'activar':'desactivar'}`);
     await renderAdminUsuarios();
-  } catch(e) { alert('Error: ' + e.message); }
+  } catch(e) { showToast('Error: ' + e.message); }
 }
 
 async function resetPassword(id) {
-  if (!confirm('¿Enviar email de reset de contraseña a este usuario?')) return;
-  try {
-    await api('POST', `/api/admin/usuarios/${id}/reset-password`);
-    alert('Email de reset enviado.');
-  } catch(e) { alert('Error: ' + e.message); }
+  showConfirm('¿Enviar email de reset de contraseña a este usuario?', async () => {
+    try {
+      await api('POST', `/api/admin/usuarios/${id}/reset-password`);
+      showToast('Email de reset enviado.');
+    } catch(e) { showToast('Error: ' + e.message); }
+  });
 }
 
 function openModalCrearUsuario() {
@@ -6888,7 +6974,7 @@ async function crearUsuarioAdmin(e) {
     });
     document.querySelector('.modal-overlay .modal')?.closest('.modal-overlay')?.remove();
     await renderAdminUsuarios();
-  } catch(err) { alert('Error: ' + err.message); }
+  } catch(err) { showToast('Error: ' + err.message); }
 }
 
 async function renderAdminVentas() {
@@ -7079,15 +7165,16 @@ async function toggleAnuncio(id, activo) {
   try {
     await api('PUT', `/api/admin/anuncios/${id}`, { activo });
     await renderAdminAnuncios();
-  } catch(e) { alert('Error: ' + e.message); }
+  } catch(e) { showToast('Error: ' + e.message); }
 }
 
 async function deleteAnuncio(id) {
-  if (!confirm('¿Eliminar este anuncio?')) return;
-  try {
-    await api('DELETE', `/api/admin/anuncios/${id}`);
-    await renderAdminAnuncios();
-  } catch(e) { alert('Error: ' + e.message); }
+  showConfirm('¿Eliminar este anuncio?', async () => {
+    try {
+      await api('DELETE', `/api/admin/anuncios/${id}`);
+      await renderAdminAnuncios();
+    } catch(e) { showToast('Error: ' + e.message); }
+  });
 }
 
 // ─── ADMIN SISTEMA STATUS ─────────────────────────────────────────────────────
@@ -7237,7 +7324,21 @@ async function submitEditarCliente(e, id) {
         setTimeout(() => showToast('Error al conectar MercadoPago: ' + (_mpError || 'error desconocido')), 400);
       }
     } else {
-      showPage('dashboard');
+      const savedHash = location.hash.replace('#', '');
+      if (savedHash && savedHash !== 'dashboard') {
+        const [savedPage, savedExtra] = savedHash.split(':');
+        const paginasValidas = [
+          'dashboard','clientes','cliente-detalle','ventas','meses',
+          'deudas','gastos','resultados','config','stock','mi-tienda','perfil'
+        ];
+        if (paginasValidas.includes(savedPage)) {
+          showPage(savedPage, savedExtra || undefined);
+        } else {
+          showPage('dashboard');
+        }
+      } else {
+        showPage('dashboard');
+      }
     }
     // Auto-sync MP cada 5 minutos silenciosamente
     async function autoSyncMP() {

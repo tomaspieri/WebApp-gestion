@@ -729,7 +729,7 @@ async function handlePostVenta(req, res, user) {
       monto:      pagado,
       fecha,
       medio_pago: medioPago,
-      nota:       `Pago al momento de compra (${body.prenda || 'venta #' + numero})`
+      nota:       `Pago al momento de compra (${body.prenda || 'venta #' + numero}) [venta:${data.id}]`
     });
   }
 
@@ -747,8 +747,8 @@ async function handlePutVenta(req, res, user, id) {
 
   const updates = {};
   if (body.prenda      !== undefined) updates.prenda       = body.prenda;
-  if (body.fechaCompra !== undefined) updates.fecha_compra = body.fechaCompra;
-  if (body.proxCuota   !== undefined) updates.prox_cuota   = body.proxCuota;
+  if (body.fechaCompra !== undefined) updates.fecha_compra = body.fechaCompra || null;
+  if (body.proxCuota   !== undefined) updates.prox_cuota   = body.proxCuota   || null;
   if (body.notas       !== undefined) updates.notas        = body.notas;
   if (body.clienteId   !== undefined) updates.cliente_id   = body.clienteId;
   if (body.costo       !== undefined) updates.costo        = parseFloat(body.costo);
@@ -820,10 +820,30 @@ async function handlePutVenta(req, res, user, id) {
 }
 
 async function handleDeleteVenta(req, res, user, id) {
+  // Obtener la venta antes de borrar para saber cliente_id y user_id
+  let qGet = adminSupabase.from('ventas').select('id, cliente_id, user_id').eq('id', id);
+  if (user.role !== 'admin') qGet = qGet.eq('user_id', user.userId);
+  const { data: venta } = await qGet.single();
+  if (!venta) return json(res, 404, { error: 'Venta no encontrada' });
+
+  // Borrar el pago asociado a esta venta (nota contiene el venta_id)
+  // Cubre: "Pago al momento de compra (...) [venta:UUID]" y "Migrado desde local (venta ID: UUID)"
+  if (venta.cliente_id) {
+    await adminSupabase.from('pagos')
+      .delete()
+      .eq('user_id', venta.user_id)
+      .eq('cliente_id', venta.cliente_id)
+      .like('nota', `%${id}%`);
+  }
+
   let q = adminSupabase.from('ventas').delete().eq('id', id);
   if (user.role !== 'admin') q = q.eq('user_id', user.userId);
   const { error } = await q;
   if (error) return json(res, 500, { error: error.message });
+
+  // Resincronizar ventas.pagado/adeuda con los pagos restantes del cliente
+  if (venta.cliente_id) await recalcularVentasAdeuda(venta.cliente_id, venta.user_id);
+
   return json(res, 200, { ok: true });
 }
 
@@ -832,13 +852,18 @@ async function handlePagoVenta(req, res, user, id) {
   const monto = parseFloat(body.monto);
   if (!monto || monto <= 0) return json(res, 400, { error: 'Monto inválido' });
 
-  let qGet = adminSupabase.from('ventas').select('pagado, precio_venta, adeuda').eq('id', id);
+  let qGet = adminSupabase.from('ventas').select('pagado, precio_venta, adeuda, descuento, tipo_descuento').eq('id', id);
   if (user.role !== 'admin') qGet = qGet.eq('user_id', user.userId);
   const { data: venta } = await qGet.single();
   if (!venta) return json(res, 404, { error: 'Venta no encontrada' });
 
+  const descuento     = parseFloat(venta.descuento) || 0;
+  const tipoDescuento = venta.tipo_descuento || 'fijo';
+  const precioFinal   = tipoDescuento === 'porcentaje'
+    ? parseFloat(venta.precio_venta) * (1 - descuento / 100)
+    : Math.max(0, parseFloat(venta.precio_venta) - descuento);
   const nuevoPagado = parseFloat(venta.pagado) + monto;
-  const nuevaAdeuda = parseFloat(venta.precio_venta) - nuevoPagado;
+  const nuevaAdeuda = precioFinal - nuevoPagado;
 
   let qUpd = adminSupabase.from('ventas')
     .update({ pagado: nuevoPagado, adeuda: Math.max(0, nuevaAdeuda), updated_at: new Date().toISOString() })
@@ -1997,6 +2022,9 @@ async function handlePostPago(req, res, user) {
 
   await logActividad(user.userId, user.email, 'pago_registrado', `cliente: ${body.clienteId}, monto: ${monto}`);
 
+  // Sincronizar ventas.pagado / ventas.adeuda con el total de pagos del cliente
+  await recalcularVentasAdeuda(body.clienteId, user.userId);
+
   // Retornar pago + nuevo saldo del cliente
   const { data: saldoData } = await adminSupabase
     .from('saldos_clientes').select('saldo, total_comprado, total_pagado')
@@ -2019,7 +2047,49 @@ async function handleDeletePago(req, res, user, id) {
   if (error) return json(res, 500, { error: error.message });
 
   await logActividad(user.userId, user.email, 'pago_eliminado', `pago_id: ${id}, monto: ${pago.monto}`);
+
+  // Re-sincronizar ventas.pagado / ventas.adeuda sin el pago eliminado
+  await recalcularVentasAdeuda(pago.cliente_id, user.userId);
+
   return json(res, 200, { ok: true });
+}
+
+// Redistribuye el total de pagos de un cliente entre sus ventas (FIFO por fecha_compra).
+// Mantiene ventas.pagado y ventas.adeuda en sincronía con la tabla pagos.
+async function recalcularVentasAdeuda(clienteId, userId) {
+  const [{ data: ventas }, { data: pagos }] = await Promise.all([
+    adminSupabase
+      .from('ventas')
+      .select('id, precio_venta, descuento, tipo_descuento')
+      .eq('cliente_id', clienteId)
+      .eq('user_id', userId)
+      .order('fecha_compra', { ascending: true }),
+    adminSupabase
+      .from('pagos')
+      .select('monto')
+      .eq('cliente_id', clienteId)
+      .eq('user_id', userId)
+  ]);
+
+  if (!ventas?.length) return;
+
+  let restante = (pagos || []).reduce((sum, p) => sum + (parseFloat(p.monto) || 0), 0);
+
+  for (const v of ventas) {
+    const descuento = parseFloat(v.descuento) || 0;
+    const precioFinal = v.tipo_descuento === 'porcentaje'
+      ? parseFloat(v.precio_venta) * (1 - descuento / 100)
+      : Math.max(0, parseFloat(v.precio_venta) - descuento);
+
+    const pagado = Math.min(restante, precioFinal);
+    const adeuda  = Math.max(0, precioFinal - pagado);
+    restante -= pagado;
+
+    await adminSupabase.from('ventas')
+      .update({ pagado, adeuda, updated_at: new Date().toISOString() })
+      .eq('id', v.id)
+      .eq('user_id', userId);
+  }
 }
 
 async function handleGetCuentaCorriente(req, res, user, clienteId) {
@@ -2662,35 +2732,39 @@ async function handleMigrationV4(req, res) {
   await exec('ADD descuento', `ALTER TABLE ventas ADD COLUMN IF NOT EXISTS descuento NUMERIC(12,2) DEFAULT 0`);
   await exec('ADD tipo_descuento', `ALTER TABLE ventas ADD COLUMN IF NOT EXISTS tipo_descuento TEXT DEFAULT 'fijo' CHECK (tipo_descuento IN ('fijo','porcentaje'))`);
 
-  // Actualizar la view para usar precio_final (con descuento aplicado)
+  // Actualizar la view con subqueries correctas (evita producto cartesiano entre ventas y pagos)
   await exec('UPDATE VIEW saldos_clientes', `CREATE OR REPLACE VIEW saldos_clientes AS
     SELECT
       c.id          AS cliente_id,
       c.user_id,
       c.nombre,
       c.telefono,
-      COALESCE(SUM(
-        CASE
-          WHEN v.tipo_descuento = 'porcentaje'
-            THEN v.precio_venta * (1 - COALESCE(v.descuento,0)/100)
-          ELSE v.precio_venta - COALESCE(v.descuento,0)
-        END * COALESCE(v.cantidad,1)
-      ), 0) AS total_comprado,
-      COALESCE(SUM(p.monto), 0) AS total_pagado,
-      COALESCE(SUM(
-        CASE
-          WHEN v.tipo_descuento = 'porcentaje'
-            THEN v.precio_venta * (1 - COALESCE(v.descuento,0)/100)
-          ELSE v.precio_venta - COALESCE(v.descuento,0)
-        END * COALESCE(v.cantidad,1)
-      ), 0) - COALESCE(SUM(p.monto), 0) AS saldo,
-      COUNT(DISTINCT v.id)          AS cant_compras,
-      MAX(v.fecha_compra)           AS ultima_compra,
-      MAX(p.fecha)                  AS ultimo_pago
+      c.notas,
+      COALESCE(v.total_comprado, 0)                                          AS total_comprado,
+      COALESCE(v.cant_compras,   0)                                          AS cant_compras,
+      COALESCE(p.total_pagado,   0)                                          AS total_pagado,
+      GREATEST(0, COALESCE(v.total_comprado, 0) - COALESCE(p.total_pagado, 0)) AS saldo,
+      v.ultima_compra,
+      p.ultimo_pago
     FROM clientes c
-    LEFT JOIN ventas v ON v.cliente_id = c.id AND v.user_id = c.user_id
-    LEFT JOIN pagos  p ON p.cliente_id = c.id AND p.user_id = c.user_id
-    GROUP BY c.id, c.user_id, c.nombre, c.telefono`);
+    LEFT JOIN (
+      SELECT
+        cliente_id, user_id,
+        SUM(CASE
+          WHEN tipo_descuento = 'porcentaje'
+            THEN precio_venta * (1 - COALESCE(descuento,0)/100)
+          ELSE precio_venta - COALESCE(descuento,0)
+        END)                                             AS total_comprado,
+        COUNT(*)                                         AS cant_compras,
+        MAX(COALESCE(fecha_compra, created_at::date))    AS ultima_compra
+      FROM ventas
+      GROUP BY cliente_id, user_id
+    ) v ON v.cliente_id = c.id AND v.user_id = c.user_id
+    LEFT JOIN (
+      SELECT cliente_id, user_id, SUM(monto) AS total_pagado, MAX(fecha) AS ultimo_pago
+      FROM pagos
+      GROUP BY cliente_id, user_id
+    ) p ON p.cliente_id = c.id AND p.user_id = c.user_id`);
 
   return json(res, 200, { ok: true, steps });
 }
@@ -2735,29 +2809,32 @@ async function handleMigrationV3(req, res) {
     c.user_id,
     c.nombre,
     c.telefono,
-    COALESCE(SUM(
-      CASE
-        WHEN v.tipo_descuento = 'porcentaje'
-          THEN v.precio_venta * (1 - COALESCE(v.descuento,0)/100)
-        ELSE v.precio_venta - COALESCE(v.descuento,0)
-      END * COALESCE(v.cantidad,1)
-    ), 0) AS total_comprado,
-    COALESCE(SUM(p.monto), 0) AS total_pagado,
-    COALESCE(SUM(
-      CASE
-        WHEN v.tipo_descuento = 'porcentaje'
-          THEN v.precio_venta * (1 - COALESCE(v.descuento,0)/100)
-        ELSE v.precio_venta - COALESCE(v.descuento,0)
-      END * COALESCE(v.cantidad,1)
-    ), 0) - COALESCE(SUM(p.monto), 0) AS saldo,
-    COUNT(DISTINCT v.id)  AS cant_compras,
-    MAX(v.fecha_compra)   AS ultima_compra,
-    MAX(p.fecha)          AS ultimo_pago
+    COALESCE(v.total_comprado, 0)                                          AS total_comprado,
+    COALESCE(v.cant_compras,   0)                                          AS cant_compras,
+    COALESCE(p.total_pagado,   0)                                          AS total_pagado,
+    GREATEST(0, COALESCE(v.total_comprado, 0) - COALESCE(p.total_pagado, 0)) AS saldo,
+    v.ultima_compra,
+    p.ultimo_pago
   FROM clientes c
-  LEFT JOIN ventas v ON v.cliente_id = c.id AND v.user_id = c.user_id
-  LEFT JOIN pagos  p ON p.cliente_id = c.id AND p.user_id = c.user_id
-  GROUP BY c.id, c.user_id, c.nombre, c.telefono`],
-    ['MIGRATE pagos existentes', `INSERT INTO pagos (user_id, cliente_id, monto, fecha, medio_pago, nota) SELECT v.user_id, v.cliente_id, (v.precio_venta * COALESCE(v.cantidad, 1)) - COALESCE(v.adeuda, 0), COALESCE(v.fecha_compra, v.created_at::date), 'efectivo', 'Pago migrado desde sistema anterior (venta ID: ' || v.id || ')' FROM ventas v WHERE v.cliente_id IS NOT NULL AND ((v.precio_venta * COALESCE(v.cantidad, 1)) - COALESCE(v.adeuda, 0)) > 0 AND NOT EXISTS (SELECT 1 FROM pagos p WHERE p.nota = 'Pago migrado desde sistema anterior (venta ID: ' || v.id || ')')`],
+  LEFT JOIN (
+    SELECT
+      cliente_id, user_id,
+      SUM(CASE
+        WHEN tipo_descuento = 'porcentaje'
+          THEN precio_venta * (1 - COALESCE(descuento,0)/100)
+        ELSE precio_venta - COALESCE(descuento,0)
+      END)                                           AS total_comprado,
+      COUNT(*)                                       AS cant_compras,
+      MAX(COALESCE(fecha_compra, created_at::date))  AS ultima_compra
+    FROM ventas
+    GROUP BY cliente_id, user_id
+  ) v ON v.cliente_id = c.id AND v.user_id = c.user_id
+  LEFT JOIN (
+    SELECT cliente_id, user_id, SUM(monto) AS total_pagado, MAX(fecha) AS ultimo_pago
+    FROM pagos
+    GROUP BY cliente_id, user_id
+  ) p ON p.cliente_id = c.id AND p.user_id = c.user_id`],
+    ['MIGRATE pagos existentes', `INSERT INTO pagos (user_id, cliente_id, monto, fecha, medio_pago, nota) SELECT v.user_id, v.cliente_id, GREATEST(0, CASE WHEN v.tipo_descuento='porcentaje' THEN v.precio_venta*(1-COALESCE(v.descuento,0)/100) ELSE v.precio_venta-COALESCE(v.descuento,0) END - COALESCE(v.adeuda,0)), COALESCE(v.fecha_compra, v.created_at::date), 'efectivo', 'Pago migrado desde sistema anterior (venta ID: ' || v.id || ')' FROM ventas v WHERE v.cliente_id IS NOT NULL AND (CASE WHEN v.tipo_descuento='porcentaje' THEN v.precio_venta*(1-COALESCE(v.descuento,0)/100) ELSE v.precio_venta-COALESCE(v.descuento,0) END - COALESCE(v.adeuda,0)) > 0 AND NOT EXISTS (SELECT 1 FROM pagos p WHERE p.nota = 'Pago migrado desde sistema anterior (venta ID: ' || v.id || ')')`],
   ];
 
   for (const [label, sql] of sqls) await exec(label, sql);
