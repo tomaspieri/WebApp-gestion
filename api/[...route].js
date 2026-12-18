@@ -814,6 +814,13 @@ async function handlePutVenta(req, res, user, id) {
         nota:       `Pago adicional en edición de venta (${body.prenda || currentVenta.prenda || 'venta editada'})`
       });
     }
+    // Reparte los pagos del cliente entre sus ventas (FIFO). Si pagó de más, el excedente
+    // queda como saldo a favor en pagos y se aplica a sus otras ventas; nunca se pierde.
+    if (clienteId) {
+      await recalcularVentasAdeuda(clienteId, user.userId);
+      const { data: fresh } = await adminSupabase.from('ventas').select('*, clientes(*)').eq('id', id).single();
+      if (fresh) return json(res, 200, toVenta(fresh));
+    }
   }
 
   return json(res, 200, toVenta(data));

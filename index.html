@@ -2242,8 +2242,27 @@ function buildDeudaList(){
     // días sin pagar: desde el último pago, o desde la última compra si nunca pagó
     const refFecha=c.ultimoPago||c.ultimaCompra||'';
     const dias=refFecha?Math.floor((Date.now()-new Date(refFecha).getTime())/86400000):null;
-    return {c, saldo, ultimaFecha, proxCuota, dias};
+    // próxima fecha de cobro: solo de las ventas que todavía tienen deuda
+    const proxCobro=vs.filter(v=>(parseFloat(v.adeuda)||0)>0&&v.proxCuota).map(v=>v.proxCuota).sort()[0]||'';
+    return {c, saldo, ultimaFecha, proxCuota, dias, proxCobro};
   }).filter(Boolean);
+}
+
+// Mensaje "faltan X días para el cobro" (solo visual, no modifica datos)
+function diasParaCobro(fecha){
+  if(!fecha) return null;
+  const [y,m,d]=fecha.slice(0,10).split('-').map(Number);
+  const hoy=new Date(); hoy.setHours(0,0,0,0);
+  return Math.round((new Date(y,m-1,d)-hoy)/86400000);
+}
+function cobroLabel(fecha){
+  const n=diasParaCobro(fecha);
+  if(n===null) return null;
+  const f=fmtDate(fecha.slice(0,10));
+  if(n>1)  return {txt:`Faltan ${n} días para el cobro (${f})`, color:n<=7?'var(--warning)':'var(--text-2)'};
+  if(n===1) return {txt:`Falta 1 día para el cobro (${f})`, color:'var(--warning)'};
+  if(n===0) return {txt:`Cobro hoy (${f})`, color:'var(--warning)'};
+  return {txt:`Cobro vencido hace ${-n} ${-n===1?'día':'días'} (${f})`, color:'var(--danger)'};
 }
 
 function renderDeudas(){
@@ -2292,16 +2311,19 @@ function filterDeudas(){
   if(!conDeuda.length){
     html=`<div class="empty-state"><div class="empty-state-icon"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" opacity=".4"><path d="M20 6 9 17l-5-5"/></svg></div><div class="empty-state-text">${q?'Sin resultados para "'+q+'"':'Ningún cliente tiene saldo pendiente'}</div></div>`;
   } else {
-    html=`<div class="client-list">`+conDeuda.map(({c,saldo,ultimaFecha,proxCuota,dias})=>{
+    html=`<div class="client-list">`+conDeuda.map(({c,saldo,ultimaFecha,proxCuota,dias,proxCobro})=>{
       const vencida=proxCuota&&isVencida(proxCuota);
       const proxima=proxCuota&&isProxima(proxCuota)&&!vencida;
       const diasColor = dias===null?'var(--text-2)':dias>30?'var(--danger)':dias>15?'var(--warning)':'var(--text-2)';
-      const diasLabel = dias!==null?`${dias}d sin pagar`:'';
+      let diasLabel = dias!==null?`${dias}d sin pagar`:'';
+      let diasColorFinal = diasColor;
+      const cobro = cobroLabel(proxCobro);
+      if (cobro) { diasLabel = cobro.txt; diasColorFinal = cobro.color; }
       return`<div class="client-card">
         <div class="avatar" style="background:${avatarColor(c.nombre)};cursor:pointer" onclick="showPage('cliente-detalle','${c.id}')">${initials(c.nombre)}</div>
         <div style="flex:1;min-width:0;cursor:pointer" onclick="showPage('cliente-detalle','${c.id}')">
           <div class="client-name">${c.nombre}${vencida?' <span class="badge badge-red" style="font-size:10px">Cuota vencida</span>':''}</div>
-          ${diasLabel?`<div class="client-meta"><span style="color:${diasColor}">${diasLabel}</span></div>`:''}
+          ${diasLabel?`<div class="client-meta"><span style="color:${diasColorFinal}">${diasLabel}</span></div>`:''}
         </div>
         <div style="text-align:right;flex-shrink:0;display:flex;flex-direction:column;align-items:flex-end;gap:6px">
           <div>
@@ -4282,7 +4304,9 @@ function calcTotales(){
     const saldoEl  = document.getElementById('saldo-quedara');
     if (saldoEl) saldoEl.innerHTML = saldoRes > 0
       ? `Saldo que quedará: <strong style="color:var(--danger)">${fmt(saldoRes)}</strong>`
-      : `<span style="color:var(--accent)">✓ Pagado completo</span>`;
+      : (pg > precioFinal && precioFinal > 0
+          ? `<span style="color:var(--accent)">✓ Pagado completo</span> · <strong>Sobran ${fmt(pg - precioFinal)}</strong>: quedan como saldo a favor del cliente`
+          : `<span style="color:var(--accent)">✓ Pagado completo</span>`);
     if (deudaAvisoEl) deudaAvisoEl.textContent = '';
   } else {
     if (deudaAvisoEl) deudaAvisoEl.textContent = precioFinal > 0 ? `Quedará una deuda de ${fmt(precioFinal)}` : '';
